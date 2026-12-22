@@ -15,7 +15,7 @@ SYMBOLS: tuple[str, ...] = ("BTC-USD", "ETH-USD", "SOL-USD")
 
 TOTAL_EXPOSURE_CAP: float = 0.15
 PER_ASSET_CAP: float = 0.07
-FLOOR_WEIGHT: float = 0.02
+FLOOR_WEIGHT: float = 0.04
 MAX_SLICE_WEIGHT: float = 0.001
 MIN_ORDER_NOTIONAL: float = 100.0
 
@@ -86,7 +86,7 @@ def compute_asset_raw_weight(
     """Compute single-asset target weight before portfolio-wide cap normalization.
 
     - Uptrend (fast EMA > slow EMA) scales weight from floor_weight up toward per_asset_cap.
-    - Downtrend keeps a small non-zero floor_weight (~2%) so sliced adjustments continue.
+    - Downtrend keeps a small non-zero floor_weight (~4%) so sliced adjustments continue.
     - Mean-reversion guard trims weight when price is stretched far above slow EMA.
     - Volatility scaling shrinks weight when recent realized vol exceeds reference vol.
     """

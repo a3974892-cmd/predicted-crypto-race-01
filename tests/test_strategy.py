@@ -55,10 +55,20 @@ class TestStrategy(unittest.TestCase):
         self.assertLessEqual(sum(weights.values()), TOTAL_EXPOSURE_CAP + 1e-9)
 
     def test_downtrend_keeps_positive_floor_weight(self) -> None:
+        self.assertAlmostEqual(FLOOR_WEIGHT, 0.04)
+        self.assertAlmostEqual(PER_ASSET_CAP, 0.07)
+        self.assertAlmostEqual(TOTAL_EXPOSURE_CAP, 0.15)
         downtrend = [100.0 * (0.999**i) for i in range(60)]
         w = compute_asset_raw_weight(downtrend)
         self.assertGreaterEqual(w, FLOOR_WEIGHT * 0.5)
         self.assertLessEqual(w, PER_ASSET_CAP)
+
+        # Flat/downtrend with zero vol yields exact 4% floor per asset (12% total across 3 assets)
+        flat = [100.0] * 60
+        weights = compute_target_weights({sym: flat for sym in SYMBOLS})
+        for sym, target_w in weights.items():
+            self.assertAlmostEqual(target_w, 0.04, msg=f"{sym} floor weight should be 0.04")
+        self.assertAlmostEqual(sum(weights.values()), 0.12)
 
     def test_mean_reversion_guard_trims_stretched_price(self) -> None:
         steady_up = [100.0 * (1.0008**i) for i in range(59)]

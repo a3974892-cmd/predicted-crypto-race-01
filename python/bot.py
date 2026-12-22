@@ -25,7 +25,7 @@ from python.strategy import (
 
 PREDICTED_BASE_URL = "https://api.predicted.gg"
 COINBASE_BASE_URL = "https://api.exchange.coinbase.com"
-CYCLE_SECONDS = 300
+CYCLE_SECONDS = 60
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STATE_FILE = REPO_ROOT.parent / "predicted-crypto-race-01-bot-state.json"
@@ -421,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
         "--interval",
         type=int,
         default=CYCLE_SECONDS,
-        help="Cycle interval in seconds (default: 300)",
+        help="Cycle interval in seconds (default: 60)",
     )
     args = parser.parse_args(argv)
 

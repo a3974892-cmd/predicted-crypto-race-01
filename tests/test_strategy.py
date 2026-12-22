@@ -81,9 +81,9 @@ class TestStrategy(unittest.TestCase):
         w_high = compute_asset_raw_weight(high_vol)
         self.assertLess(w_high, w_low)
 
-    def test_slice_sizing_caps_at_half_percent_and_skips_dust(self) -> None:
+    def test_slice_sizing_caps_at_tenth_percent_and_skips_dust(self) -> None:
         equity = 100_000.0
-        # Target 5% ($5,000), current 0 -> slice should be capped at 0.5% ($500)
+        # Target 5% ($5,000), current 0 -> slice should be capped at 0.1% ($100)
         order = compute_slice_order(
             symbol="BTC-USD",
             equity=equity,
@@ -95,7 +95,7 @@ class TestStrategy(unittest.TestCase):
         assert order is not None
         self.assertEqual(order.side, "buy")
         self.assertAlmostEqual(order.notional, equity * MAX_SLICE_WEIGHT)
-        self.assertAlmostEqual(order.qty, 500.0 / 50_000.0)
+        self.assertAlmostEqual(order.qty, 100.0 / 50_000.0)
 
         # Dust difference ($50 < $100 min notional) should be skipped
         dust_order = compute_slice_order(

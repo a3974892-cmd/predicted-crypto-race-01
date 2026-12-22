@@ -16,7 +16,7 @@ SYMBOLS: tuple[str, ...] = ("BTC-USD", "ETH-USD", "SOL-USD")
 TOTAL_EXPOSURE_CAP: float = 0.15
 PER_ASSET_CAP: float = 0.07
 FLOOR_WEIGHT: float = 0.02
-MAX_SLICE_WEIGHT: float = 0.005
+MAX_SLICE_WEIGHT: float = 0.001
 MIN_ORDER_NOTIONAL: float = 100.0
 
 FAST_EMA_SPAN: int = 12
@@ -230,7 +230,7 @@ def compute_slice_order(
     max_slice_weight: float = MAX_SLICE_WEIGHT,
     min_notional: float = MIN_ORDER_NOTIONAL,
 ) -> OrderDecision | None:
-    """Compute a single sliced order moving at most max_slice_weight (0.5%) of equity toward target."""
+    """Compute a single sliced order moving at most max_slice_weight (0.1%) of equity toward target."""
     if equity <= 0.0 or mark_price <= 0.0:
         return None
 
@@ -282,7 +282,7 @@ def plan_cycle_orders(
     breaker_latched: bool = False,
     min_notional: float = MIN_ORDER_NOTIONAL,
 ) -> tuple[list[OrderDecision], bool, float]:
-    """Plan all orders for one 5-minute cycle.
+    """Plan all orders for one 60-second cycle.
 
     Returns (decisions, breaker_active, updated_peak_equity).
     """

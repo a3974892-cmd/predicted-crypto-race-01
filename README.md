@@ -1,8 +1,8 @@
 # predicted-crypto-race-01
 
-![make.fun](https://make.fun/badge/predicted-crypto-race-01.svg)
-![rank](https://make.fun/badge/predicted-crypto-race-01/a3974892-cmd/predicted-crypto-race-01/rank.svg)
-![reward](https://make.fun/badge/predicted-crypto-race-01/a3974892-cmd/predicted-crypto-race-01/reward.svg)
+[![make.fun · predicted-crypto-race-01](https://make.fun/badge/predicted-crypto-race-01.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+[![rank](https://make.fun/badge/predicted-crypto-race-01/a3974892-cmd/predicted-crypto-race-01/rank.svg)](https://make.fun/bounty/predicted-crypto-race-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+[![reward](https://make.fun/badge/predicted-crypto-race-01/a3974892-cmd/predicted-crypto-race-01/reward.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
 
 Low-variance, long-only crypto paper-trading bot for the **make.fun / predicted.gg** 24-hour race (`2026-12-22T12:00Z` to `2026-12-23T12:00Z`) trading `BTC-USD`, `ETH-USD`, and `SOL-USD`. Built with 100% Python standard library.
 
@@ -14,7 +14,7 @@ The competition scores portfolios using the **Manipulation-Proof Performance Mea
 - **EMA Trend Weights:** Computes fast (12-bar) and slow (48-bar) EMAs on 5-minute closes from the public Coinbase Exchange feed. Stronger uptrends scale weight toward the 7% cap; downtrends retain a small **~2% floor weight** rather than dropping to zero so incremental slicing continues generating tagged fills.
 - **Mean-Reversion Guard:** If price stretches more than **+1.5% above the slow EMA**, target allocation is trimmed to avoid chasing overextended spikes.
 - **Volatility Scaling:** Realized 5-minute log-return volatility scales targets down when market volatility exceeds the reference baseline.
-- **Sliced Execution & Order Tagging:** Each 5-minute cycle adjusts at most **0.5% of equity per asset** toward its target weight (minimum order notional `$100`). Every live order is tagged with `client_order_id = "mf1.<commit8>.<n>"` using a persistent monotonic counter so >80% of accepted orders carry the submitted commit tag and plenty of fills are recorded before deadline.
+- **Sliced Execution & Order Tagging:** Each 60-second cycle adjusts at most **0.1% of equity per asset** toward its target weight (minimum order notional `$100`). Every live order is tagged with `client_order_id = "mf1.<commit8>.<n>"` using a persistent monotonic counter so >80% of accepted orders carry the submitted commit tag and plenty of fills are recorded before deadline.
 
 ## Risk Controls
 
@@ -45,7 +45,7 @@ python3 -m python.bot --once --dry-run
 # Run a single live cycle
 python3 -m python.bot --once
 
-# Run continuous 5-minute cycles until the 2026-12-23T11:30Z flatten deadline
+# Run continuous 60-second cycles until the 2026-12-23T11:30Z flatten deadline
 python3 -m python.bot
 ```
 

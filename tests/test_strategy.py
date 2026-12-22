@@ -73,6 +73,30 @@ class SizingTests(unittest.TestCase):
         self.assertLessEqual(orders[0].notional,
                              strategy.MAX_SLICE_FRACTION * 10000.0)
 
+    def test_small_target_stages_into_at_least_three_slices(self):
+        # 2.2%-of-equity target at a 1% slice cap needs >=3 polls/fills,
+        # helping reach the race's >=10 window-fill requirement.
+        self.assertEqual(strategy.MAX_SLICE_FRACTION, 0.01)
+        self.assertEqual(strategy.MIN_TRADE_FRACTION, 0.002)
+        signal = strategy.signal_for("BTC-USD", rising())
+        signal.target_fraction = 0.022
+        equity = 10000.0
+        held = 0.0
+        slices = []
+        for _ in range(10):
+            orders = strategy.plan_orders(
+                [signal], equity, {"BTC-USD": held})
+            if not orders:
+                break
+            self.assertEqual(orders[0].side, "buy")
+            self.assertLessEqual(
+                orders[0].notional,
+                strategy.MAX_SLICE_FRACTION * equity)
+            slices.append(orders[0].notional)
+            held += orders[0].notional
+        self.assertGreaterEqual(len(slices), 3)
+        self.assertAlmostEqual(held, 0.022 * equity)
+
     def test_dust_rebalance_skipped(self):
         signal = strategy.signal_for("BTC-USD", rising())
         signal.target_fraction = 0.05

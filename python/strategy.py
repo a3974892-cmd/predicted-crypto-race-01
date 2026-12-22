@@ -28,8 +28,8 @@ TARGET_BAR_VOL = 0.004          # desired per-bar (poll interval) vol
 STOP_LOSS_FRACTION = 0.025      # flatten a position down 2.5% from entry
 TAKE_PROFIT_FRACTION = 0.03     # trim half a position up 3% from entry
 MAX_DRAWDOWN_FRACTION = 0.015   # portfolio circuit breaker at -1.5%
-MIN_TRADE_FRACTION = 0.004      # ignore rebalances below 0.4% of equity
-MAX_SLICE_FRACTION = 0.02       # stage entries: <=2% of equity per order
+MIN_TRADE_FRACTION = 0.002      # ignore rebalances below 0.2% of equity
+MAX_SLICE_FRACTION = 0.01       # stage entries: <=1% of equity per order
 
 
 def clamp(value, low, high):

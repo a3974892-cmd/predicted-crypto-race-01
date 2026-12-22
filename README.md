@@ -28,7 +28,7 @@ that the variance penalty would erase anyway.
     and only leans into dips inside an intact uptrend.
   - Realized-volatility scaling shrinks positions as the market gets
     wilder (and starts at half size until enough history exists).
-  - Entries are staged in slices of at most 2% of equity per poll,
+  - Entries are staged in slices of at most 1% of equity per poll,
     which builds the required fill count without churn.
   - Per-position stop-loss (-2.5%, then a 2h cooldown) and take-profit
     trim (+3%), plus a portfolio circuit breaker: -1.5% drawdown from

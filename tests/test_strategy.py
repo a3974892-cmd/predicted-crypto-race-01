@@ -3,12 +3,15 @@
 Run: python3 -m unittest discover -s tests -v
 """
 
+import json
+import math
 import os
 import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
@@ -74,9 +77,10 @@ class SizingTests(unittest.TestCase):
                              strategy.MAX_SLICE_FRACTION * 10000.0)
 
     def test_small_target_stages_into_at_least_three_slices(self):
-        # 2.2%-of-equity target at a 1% slice cap needs >=3 polls/fills,
-        # helping reach the race's >=10 window-fill requirement.
-        self.assertEqual(strategy.MAX_SLICE_FRACTION, 0.01)
+        # 2.2%-of-equity target at a 0.5% slice cap needs >=5
+        # polls/fills, helping reach the race's >=10 window-fill
+        # requirement while staying under venue volume caps.
+        self.assertEqual(strategy.MAX_SLICE_FRACTION, 0.005)
         self.assertEqual(strategy.MIN_TRADE_FRACTION, 0.002)
         signal = strategy.signal_for("BTC-USD", rising())
         signal.target_fraction = 0.022
@@ -94,7 +98,7 @@ class SizingTests(unittest.TestCase):
                 strategy.MAX_SLICE_FRACTION * equity)
             slices.append(orders[0].notional)
             held += orders[0].notional
-        self.assertGreaterEqual(len(slices), 3)
+        self.assertGreaterEqual(len(slices), 5)
         self.assertAlmostEqual(held, 0.022 * equity)
 
     def test_dust_rebalance_skipped(self):
@@ -183,6 +187,155 @@ class TaggingTests(unittest.TestCase):
         self.assertEqual(first, "mf1.deadbeef.1")
         self.assertEqual(second, "mf1.deadbeef.2")
         self.assertTrue(re.fullmatch(r"mf1\.[0-9a-f]{8}\.\d+", second))
+
+
+def volume_cap_error(max_qty=0.4914941):
+    """The live refusal shape: HTTP 422 order_refused / volume_cap."""
+    body = {"error": "order_refused",
+            "details": {"reason": "volume_cap", "max_qty": max_qty}}
+    return bot.HttpError(
+        "POST https://api.predicted.gg/v1/orders -> HTTP 422: "
+        + json.dumps(body),
+        status=422, body_text=json.dumps(body), body=body)
+
+
+class VolumeCapTests(unittest.TestCase):
+    """Mocked-http tests: no network, no key. Regression for the live
+    run where an ETH volume_cap refusal aborted the whole cycle and
+    SOL was never attempted."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(os.environ, {
+            "BOT_STATE_FILE": str(Path(self.tmp.name) / "state.json"),
+            "BOT_COMMIT8": "deadbeef",
+        })
+        self.env.start()
+        os.environ.pop("RACE_END_ISO", None)
+        self.state = bot.load_state()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_parse_volume_cap_shapes(self):
+        self.assertEqual(bot.parse_volume_cap(volume_cap_error()),
+                         0.4914941)
+        # Parsed body dict and legacy message-embedded body both parse.
+        self.assertEqual(bot.parse_volume_cap(
+            {"details": {"reason": "volume_cap", "max_qty": "0.25"}}),
+            0.25)
+        self.assertEqual(bot.parse_volume_cap(RuntimeError(
+            'HTTP 422: {"reason": "volume_cap", "max_qty": 1.5}')), 1.5)
+        # Other refusals / missing or bad max_qty do not.
+        self.assertIsNone(bot.parse_volume_cap(bot.HttpError(
+            "HTTP 422: insufficient_funds", status=422,
+            body={"error": "order_refused",
+                  "details": {"reason": "insufficient_funds",
+                              "max_qty": 1.0}})))
+        self.assertIsNone(bot.parse_volume_cap(volume_cap_error(0)))
+        self.assertIsNone(bot.parse_volume_cap(RuntimeError("boom")))
+
+    def test_shrink_retry_once_with_new_tag(self):
+        calls = []
+
+        def fake_http(method, url, api_key=None, payload=None, retries=3):
+            calls.append(dict(payload))
+            if len(calls) == 1:
+                raise volume_cap_error()
+            return {"order": {"status": "filled"}}
+
+        price = 1465.0  # 0.4914941 ETH ~= $720 at the live refusal
+        with mock.patch.object(bot, "http_json", fake_http):
+            result = bot.place_order(
+                self.state, "key", "ETH-USD", "buy", notional=1000.0,
+                reason="test", live=True, price=price)
+        self.assertIsNotNone(result)
+        self.assertEqual(len(calls), 2)
+        expected = math.floor(0.9 * 0.4914941 * price * 100.0) / 100.0
+        self.assertEqual(calls[0]["notional"], "1000.00")
+        self.assertEqual(calls[1]["notional"], "{:.2f}".format(expected))
+        self.assertLess(float(calls[1]["notional"]), 0.4914941 * price)
+        # Retry carries a NEW tag and the sequence was persisted.
+        self.assertEqual(calls[0]["client_order_id"], "mf1.deadbeef.1")
+        self.assertEqual(calls[1]["client_order_id"], "mf1.deadbeef.2")
+        self.assertEqual(bot.load_state()["seq"], 2)
+        self.assertEqual(self.state["orders_placed"], 1)
+
+    def test_still_refused_after_shrink_logs_and_continues(self):
+        calls = []
+
+        def fake_http(method, url, api_key=None, payload=None, retries=3):
+            calls.append(dict(payload))
+            raise volume_cap_error()
+
+        with mock.patch.object(bot, "http_json", fake_http):
+            result = bot.place_order(
+                self.state, "key", "ETH-USD", "buy", notional=1000.0,
+                reason="test", live=True, price=1465.0)
+        self.assertIsNone(result)          # no raise: cycle continues
+        self.assertEqual(len(calls), 2)    # exactly one shrink retry
+        self.assertEqual(self.state.get("orders_placed", 0), 0)
+
+    def test_other_refusal_is_isolated_without_retry(self):
+        calls = []
+
+        def fake_http(method, url, api_key=None, payload=None, retries=3):
+            calls.append(dict(payload))
+            raise bot.HttpError("HTTP 422: insufficient_funds",
+                                status=422, body_text="insufficient_funds")
+
+        with mock.patch.object(bot, "http_json", fake_http):
+            result = bot.place_order(
+                self.state, "key", "ETH-USD", "buy", notional=1000.0,
+                reason="test", live=True, price=1465.0)
+        self.assertIsNone(result)
+        self.assertEqual(len(calls), 1)
+
+    def run_mocked_cycle(self, eth_always_refused=False):
+        """BTC fills, ETH hits volume_cap, SOL must still be attempted."""
+        prices = {"BTC-USD": 90000.0, "ETH-USD": 1465.0, "SOL-USD": 200.0}
+        posts = []
+
+        def fake_http(method, url, api_key=None, payload=None, retries=3):
+            if url.endswith("/v1/account"):
+                return {"equity": 200000.0}   # 0.5% slice = $1000
+            if url.endswith("/v1/positions"):
+                return {"items": []}
+            posts.append(dict(payload))
+            if payload["symbol"] == "ETH-USD" and (
+                    eth_always_refused
+                    or payload["notional"] == "1000.00"):
+                raise volume_cap_error()
+            return {"order": {"status": "filled"}}
+
+        with mock.patch.object(bot, "http_json", fake_http), \
+                mock.patch.object(bot, "fetch_price",
+                                  lambda s: prices[s]):
+            bot.run_cycle(self.state, "key",
+                          ["BTC-USD", "ETH-USD", "SOL-USD"], live=True)
+        return posts
+
+    def test_cycle_isolation_eth_refusal_sol_still_attempted(self):
+        posts = self.run_mocked_cycle()
+        self.assertEqual([p["symbol"] for p in posts],
+                         ["BTC-USD", "ETH-USD", "ETH-USD", "SOL-USD"])
+        self.assertEqual([p["notional"] for p in posts],
+                         ["1000.00", "1000.00", "648.03", "1000.00"])
+        self.assertEqual([p["client_order_id"] for p in posts],
+                         ["mf1.deadbeef.{}".format(n) for n in (1, 2, 3, 4)])
+        self.assertEqual(self.state["orders_placed"], 3)
+        self.assertEqual(set(self.state["entries"]),
+                         {"BTC-USD", "ETH-USD", "SOL-USD"})
+
+    def test_cycle_isolation_eth_retry_refused_sol_still_attempted(self):
+        posts = self.run_mocked_cycle(eth_always_refused=True)
+        self.assertEqual([p["symbol"] for p in posts],
+                         ["BTC-USD", "ETH-USD", "ETH-USD", "SOL-USD"])
+        self.assertEqual(self.state["orders_placed"], 2)
+        # Refused ETH buy must not anchor an entry; SOL still bought.
+        self.assertEqual(set(self.state["entries"]),
+                         {"BTC-USD", "SOL-USD"})
 
 
 if __name__ == "__main__":

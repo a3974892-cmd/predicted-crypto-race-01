@@ -29,7 +29,11 @@ STOP_LOSS_FRACTION = 0.025      # flatten a position down 2.5% from entry
 TAKE_PROFIT_FRACTION = 0.03     # trim half a position up 3% from entry
 MAX_DRAWDOWN_FRACTION = 0.015   # portfolio circuit breaker at -1.5%
 MIN_TRADE_FRACTION = 0.002      # ignore rebalances below 0.2% of equity
-MAX_SLICE_FRACTION = 0.01       # stage entries: <=1% of equity per order
+MAX_SLICE_FRACTION = 0.005      # stage entries: <=0.5% of equity/order
+                                # (halved after live volume_cap refusals
+                                # at 1% slices; smaller slices stay
+                                # under typical venue volume caps and
+                                # stage more fills per target)
 
 
 def clamp(value, low, high):

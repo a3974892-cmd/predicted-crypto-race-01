@@ -12,6 +12,10 @@ Safety defaults:
   * Every race order is tagged client_order_id=mf1.<commit8>.<n> with a
     sequence number persisted to the state file BEFORE the order is
     sent, so a crash can never reuse a tag.
+  * Per-order error isolation: one refused/failed order is logged and
+    skipped, never aborting the remaining orders in the cycle. A
+    volume_cap refusal is retried once at 90% of the venue's max_qty
+    (new tag), then likewise logged and skipped if still refused.
   * Portfolio drawdown circuit breaker flattens and halts buying.
   * Optional RACE_END_ISO: flatten everything shortly before the end.
 
@@ -33,7 +37,9 @@ Usage: python3 python/bot.py [--once] [--dry-run] [--flatten]
 
 import argparse
 import json
+import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -66,6 +72,70 @@ def log(message):
 
 
 # ---------------------------------------------------------------- HTTP
+class HttpError(RuntimeError):
+    """HTTP failure carrying status + parsed body for refusal parsing."""
+
+    def __init__(self, message, status=None, body_text="", body=None):
+        super().__init__(message)
+        self.status = status
+        self.body_text = body_text
+        self.body = body
+
+
+def _find_max_qty(node):
+    """Recursively find a max_qty/maxQty value in a parsed error body."""
+    if isinstance(node, dict):
+        for key in ("max_qty", "maxQty"):
+            if key in node:
+                try:
+                    return float(node[key])
+                except (TypeError, ValueError):
+                    return None
+        for value in node.values():
+            found = _find_max_qty(value)
+            if found is not None:
+                return found
+    elif isinstance(node, (list, tuple)):
+        for value in node:
+            found = _find_max_qty(value)
+            if found is not None:
+                return found
+    return None
+
+
+def parse_volume_cap(error):
+    """Return details.max_qty if `error` is a volume_cap refusal.
+
+    Accepts an HttpError, a parsed body dict, or any exception whose
+    message embeds the refusal body (older RuntimeError shape). The
+    venue answers HTTP 422 order_refused with a volume_cap reason and
+    the largest quantity it would accept; returns None for anything
+    else (other refusals, missing/non-positive max_qty).
+    """
+    body = getattr(error, "body", None)
+    if isinstance(error, dict):
+        body = error
+    text = getattr(error, "body_text", "") or str(error)
+    combined = text
+    if body is not None:
+        combined += " " + json.dumps(body)
+    if "volume_cap" not in combined:
+        return None
+    max_qty = _find_max_qty(body)
+    if max_qty is None:
+        match = re.search(
+            r'"?max_qty"?\s*[:=]\s*"?([0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?)',
+            combined)
+        if match:
+            try:
+                max_qty = float(match.group(1))
+            except ValueError:
+                max_qty = None
+    if max_qty is None or not math.isfinite(max_qty) or max_qty <= 0:
+        return None
+    return max_qty
+
+
 def build_request(method, url, api_key=None, payload=None):
     """Request with explicit UA/Accept (see USER_AGENT note above).
 
@@ -92,9 +162,14 @@ def http_json(method, url, api_key=None, payload=None, retries=3):
             with urllib.request.urlopen(request, timeout=20) as response:
                 return json.loads(response.read().decode() or "{}")
         except urllib.error.HTTPError as error:
-            detail = error.read().decode(errors="replace")[:300]
-            last_error = RuntimeError(
-                "{} {} -> HTTP {}: {}".format(method, url, error.code, detail))
+            detail = error.read().decode(errors="replace")[:2000]
+            try:
+                parsed = json.loads(detail)
+            except ValueError:
+                parsed = None
+            last_error = HttpError(
+                "{} {} -> HTTP {}: {}".format(method, url, error.code, detail),
+                status=error.code, body_text=detail, body=parsed)
             if error.code < 500 and error.code != 429:
                 raise last_error
         except (urllib.error.URLError, TimeoutError, ValueError) as error:
@@ -201,8 +276,9 @@ def fetch_positions(api_key):
     return positions
 
 
-def place_order(state, api_key, symbol, side, notional=None, qty=None,
+def _send_order(state, api_key, symbol, side, notional=None, qty=None,
                 reason="", live=False):
+    """One order attempt with a fresh persisted tag; raises on failure."""
     tag = next_tag(state)
     payload = {
         "client_order_id": tag,
@@ -220,7 +296,7 @@ def place_order(state, api_key, symbol, side, notional=None, qty=None,
     if not live:
         log("DRY-RUN {} {} {} tag={} ({})".format(side, size, symbol, tag,
                                                   reason))
-        return None
+        return {"dry_run": True, "client_order_id": tag}
     result = http_json("POST", API_BASE + "/v1/orders", api_key, payload)
     state["orders_placed"] = int(state.get("orders_placed", 0)) + 1
     save_state(state)
@@ -230,12 +306,67 @@ def place_order(state, api_key, symbol, side, notional=None, qty=None,
     return result
 
 
+def place_order(state, api_key, symbol, side, notional=None, qty=None,
+                reason="", live=False, price=None):
+    """Place one order with per-order error isolation.
+
+    Returns the venue result (or a dry-run marker) on success and None
+    on any refusal/failure, logging and continuing instead of raising,
+    so one bad order never aborts the rest of the cycle. A volume_cap
+    refusal (HTTP 422 order_refused with details.max_qty) is retried
+    exactly once, shrunk to 90% of max_qty * price as a notional order
+    under a NEW persisted mf1.<commit8>.<n> tag; if that is refused
+    too, it is logged and skipped like any other failure.
+    """
+    try:
+        return _send_order(state, api_key, symbol, side,
+                           notional=notional, qty=qty, reason=reason,
+                           live=live)
+    except Exception as error:
+        max_qty = parse_volume_cap(error) if live else None
+        if max_qty is not None and price and price > 0:
+            # Floor to cents so rounding can never push back over cap.
+            shrunk = math.floor(0.9 * max_qty * price * 100.0) / 100.0
+            original = notional if notional is not None else (
+                qty * price if qty is not None else None)
+            if shrunk > 0 and (original is None or shrunk < original):
+                log("VOLUME_CAP {} {}: max_qty={} price={:.2f}; retrying "
+                    "once at ${:.2f} (90% of cap)".format(
+                        side, symbol, max_qty, price, shrunk))
+                try:
+                    return _send_order(
+                        state, api_key, symbol, side, notional=shrunk,
+                        qty=None,
+                        reason=(reason + "; volume-cap shrink retry")
+                        .strip("; "),
+                        live=live)
+                except Exception as retry_error:
+                    log("ORDER FAILED {} {} after volume-cap shrink "
+                        "retry, continuing: {}".format(
+                            side, symbol, retry_error))
+                    return None
+            log("VOLUME_CAP {} {}: max_qty={} but shrunk ${:.2f} is not "
+                "below the original order; not retrying".format(
+                    side, symbol, max_qty, shrunk))
+        log("ORDER FAILED {} {} ({}), continuing: {}".format(
+            side, symbol, reason, error))
+        return None
+
+
 def flatten_all(state, api_key, positions, live, reason):
     for symbol, pos in sorted(positions.items()):
         if pos["qty"] > 0:
-            place_order(state, api_key, symbol, "sell", qty=pos["qty"],
-                        reason=reason, live=live)
-            state.get("entries", {}).pop(symbol, None)
+            try:
+                placed = place_order(
+                    state, api_key, symbol, "sell", qty=pos["qty"],
+                    reason=reason, live=live,
+                    price=pos.get("mark_price") or None)
+            except Exception as error:  # isolation: keep flattening rest
+                log("flatten {} failed, continuing: {}".format(symbol,
+                                                               error))
+                placed = None
+            if placed is not None:
+                state.get("entries", {}).pop(symbol, None)
     save_state(state)
 
 
@@ -301,23 +432,39 @@ def run_cycle(state, api_key, symbols, live):
     entries = state.setdefault("entries", {})
     cooldowns = state.setdefault("cooldowns", {})
 
-    # Per-position exits before any new buying.
+    # Per-position exits before any new buying. Each exit is isolated:
+    # a refusal is logged and the remaining exits/orders still run.
     exited = set()
     for symbol, pos in sorted(positions.items()):
         mark = prices.get(symbol) or pos["mark_price"]
         action = strategy.position_exit(entries.get(symbol), mark)
         if action == "stop" and pos["qty"] > 0:
-            place_order(state, api_key, symbol, "sell", qty=pos["qty"],
-                        reason="stop-loss", live=live)
-            entries.pop(symbol, None)
+            try:
+                placed = place_order(
+                    state, api_key, symbol, "sell", qty=pos["qty"],
+                    reason="stop-loss", live=live, price=mark or None)
+            except Exception as error:
+                log("stop-loss {} failed, continuing: {}".format(symbol,
+                                                                 error))
+                placed = None
+            # Even if the sell was refused, do not buy more this cycle.
             cooldowns[symbol] = now + COOLDOWN_SECONDS
             exited.add(symbol)
-            current_values[symbol] = 0.0
+            if placed is not None:
+                entries.pop(symbol, None)
+                current_values[symbol] = 0.0
         elif action == "take_profit" and pos["qty"] > 0:
-            place_order(state, api_key, symbol, "sell",
-                        qty=pos["qty"] / 2.0, reason="take-profit trim",
-                        live=live)
-            current_values[symbol] = pos["value"] / 2.0
+            try:
+                placed = place_order(
+                    state, api_key, symbol, "sell", qty=pos["qty"] / 2.0,
+                    reason="take-profit trim", live=live,
+                    price=mark or None)
+            except Exception as error:
+                log("take-profit {} failed, continuing: {}".format(
+                    symbol, error))
+                placed = None
+            if placed is not None:
+                current_values[symbol] = pos["value"] / 2.0
 
     signals = []
     for symbol in symbols:
@@ -343,12 +490,21 @@ def run_cycle(state, api_key, symbols, live):
             if mark > 0:
                 qty = min(positions[order.symbol]["qty"],
                           order.notional / mark)
-        place_order(state, api_key, order.symbol, order.side,
-                    notional=None if qty else order.notional, qty=qty,
-                    reason=order.reason, live=live)
-        if order.side == "buy":
+        try:
+            placed = place_order(
+                state, api_key, order.symbol, order.side,
+                notional=None if qty else order.notional, qty=qty,
+                reason=order.reason, live=live,
+                price=prices.get(order.symbol))
+        except Exception as error:  # isolation: remaining orders run
+            log("order {} {} failed, continuing: {}".format(
+                order.side, order.symbol, error))
+            placed = None
+        if placed is not None and order.side == "buy":
             # Track a simple entry anchor for stop/take-profit checks;
-            # refresh toward the latest buy price.
+            # refresh toward the latest buy price. Only on success: a
+            # refused buy must not anchor exits for a position we
+            # do not hold.
             entries[order.symbol] = prices[order.symbol]
     save_state(state)
     log("cycle done: equity={:.2f} peak={:.2f} orders_placed={} "

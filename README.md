@@ -28,8 +28,13 @@ that the variance penalty would erase anyway.
     and only leans into dips inside an intact uptrend.
   - Realized-volatility scaling shrinks positions as the market gets
     wilder (and starts at half size until enough history exists).
-  - Entries are staged in slices of at most 1% of equity per poll,
-    which builds the required fill count without churn.
+  - Entries are staged in slices of at most 0.5% of equity per poll,
+    which builds the required fill count without churn and stays
+    under the venue's per-order volume caps.
+  - Per-order error isolation: a refused order is logged and skipped
+    without aborting the rest of the cycle; a `volume_cap` refusal is
+    retried once at 90% of the venue's `max_qty` under a new order
+    tag, then skipped if still refused.
   - Per-position stop-loss (-2.5%, then a 2h cooldown) and take-profit
     trim (+3%), plus a portfolio circuit breaker: -1.5% drawdown from
     peak equity flattens everything and halts buying.
@@ -80,7 +85,9 @@ python3 -m unittest discover -s tests -v
 
 Covers signal direction and caps, volatility scaling, order slicing and
 long-only sizing, stop/take-profit/circuit-breaker exits, bind nonce
-format, and persistent order tagging.
+format, persistent order tagging, and (with mocked HTTP, no network or
+key) volume-cap refusal parsing, the shrink-and-retry-once path, and
+per-order isolation so one refusal never blocks the remaining orders.
 
 ## Layout
 

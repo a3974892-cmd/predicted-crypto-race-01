@@ -49,6 +49,11 @@ API_BASE = (os.environ.get("PREDICTED_API_URL")
             or os.environ.get("CT_API_URL")
             or "https://api.predicted.gg").rstrip("/")
 COINBASE = "https://api.exchange.coinbase.com/products/{}/ticker"
+# Cloudflare in front of api.predicted.gg rejects the default
+# python-urllib User-Agent with HTTP 403 / error 1010; an explicit
+# UA (verified live: 401 unauthenticated instead of 403) passes.
+USER_AGENT = "predicted-crypto-race-01/1.0"
+ACCEPT = "application/json"
 DEFAULT_SYMBOLS = "BTC-USD,ETH-USD,SOL-USD"
 HISTORY_CAP = 240          # price samples kept per symbol
 FLATTEN_BEFORE_END = timedelta(minutes=30)
@@ -61,17 +66,28 @@ def log(message):
 
 
 # ---------------------------------------------------------------- HTTP
+def build_request(method, url, api_key=None, payload=None):
+    """Request with explicit UA/Accept (see USER_AGENT note above).
+
+    Used for every call: predicted.gg account/positions/orders and
+    the Coinbase public price fetch alike.
+    """
+    body = json.dumps(payload).encode() if payload is not None else None
+    request = urllib.request.Request(url, data=body, method=method)
+    request.add_header("Content-Type", "application/json")
+    request.add_header("Accept", ACCEPT)
+    request.add_header("User-Agent", USER_AGENT)
+    if api_key:
+        request.add_header("Authorization", "Bearer " + api_key)
+    return request
+
+
 def http_json(method, url, api_key=None, payload=None, retries=3):
     """JSON request with backoff. POSTs retry with the SAME payload, so
     the client_order_id is identical and the venue can dedupe."""
-    body = json.dumps(payload).encode() if payload is not None else None
     last_error = None
     for attempt in range(retries):
-        request = urllib.request.Request(url, data=body, method=method)
-        request.add_header("Content-Type", "application/json")
-        request.add_header("User-Agent", "predicted-crypto-race-01 bot")
-        if api_key:
-            request.add_header("Authorization", "Bearer " + api_key)
+        request = build_request(method, url, api_key, payload)
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
                 return json.loads(response.read().decode() or "{}")

@@ -118,6 +118,32 @@ class BindTests(unittest.TestCase):
             "predicted-crypto-race-01", "acct", "other"))
 
 
+class HttpHeaderTests(unittest.TestCase):
+    """Cloudflare 403/1010 regression: every urllib request must carry
+    an explicit User-Agent (never python-urllib's default) + Accept."""
+
+    def assert_headers(self, request):
+        headers = {k.lower(): v for k, v in request.header_items()}
+        self.assertEqual(headers.get("user-agent"),
+                         "predicted-crypto-race-01/1.0")
+        self.assertNotIn("python-urllib", headers["user-agent"])
+        self.assertEqual(headers.get("accept"), "application/json")
+
+    def test_bot_requests_carry_headers(self):
+        # predicted.gg call with key, and Coinbase price fetch without.
+        self.assert_headers(bot.build_request(
+            "GET", "https://api.predicted.gg/v1/account", "secret"))
+        self.assert_headers(bot.build_request(
+            "GET", bot.COINBASE.format("BTC-USD")))
+        self.assert_headers(bot.build_request(
+            "POST", "https://api.predicted.gg/v1/orders", "secret",
+            {"symbol": "BTC-USD"}))
+
+    def test_bind_request_carries_headers(self):
+        self.assert_headers(bind.build_request(
+            "https://api.predicted.gg", {"symbol": "BTC-USD"}, "secret"))
+
+
 class TaggingTests(unittest.TestCase):
     def test_tags_increment_and_persist(self):
         with tempfile.TemporaryDirectory() as tmp:

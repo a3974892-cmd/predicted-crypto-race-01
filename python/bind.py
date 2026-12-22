@@ -30,6 +30,23 @@ import urllib.request
 from pathlib import Path
 
 DEFAULT_SLUG = "predicted-crypto-race-01"
+# Cloudflare in front of api.predicted.gg rejects the default
+# python-urllib User-Agent with HTTP 403 / error 1010; an explicit
+# UA (verified live: 401 unauthenticated instead of 403) passes.
+USER_AGENT = "predicted-crypto-race-01/1.0"
+ACCEPT = "application/json"
+
+
+def build_request(api_base, payload, api_key):
+    """Bind-order POST with explicit UA/Accept headers."""
+    request = urllib.request.Request(
+        api_base + "/v1/orders",
+        data=json.dumps(payload).encode(), method="POST")
+    request.add_header("Content-Type", "application/json")
+    request.add_header("Accept", ACCEPT)
+    request.add_header("User-Agent", USER_AGENT)
+    request.add_header("Authorization", "Bearer " + api_key)
+    return request
 
 
 def bind_nonce(slug, makefun_account_id, agent_id):
@@ -80,11 +97,7 @@ def main(argv=None):
     api_base = (os.environ.get("PREDICTED_API_URL")
                 or os.environ.get("CT_API_URL")
                 or "https://api.predicted.gg").rstrip("/")
-    request = urllib.request.Request(
-        api_base + "/v1/orders",
-        data=json.dumps(payload).encode(), method="POST")
-    request.add_header("Content-Type", "application/json")
-    request.add_header("Authorization", "Bearer " + api_key)
+    request = build_request(api_base, payload, api_key)
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
             result = json.loads(response.read().decode() or "{}")

@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import time
@@ -93,7 +94,7 @@ class PredictedClient:
         self,
         api_key: str,
         base_url: str = PREDICTED_BASE_URL,
-        timeout: float = 15.0,
+        timeout: float = 60.0,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
@@ -182,6 +183,18 @@ def fetch_coinbase_closes(
     return [float(r[4]) for r in valid_rows]
 
 
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return True
+        if reason is not None and "timed out" in str(reason).lower():
+            return True
+    return "timed out" in str(exc).lower()
+
+
 def execute_order_with_retry(
     client: PredictedClient,
     decision: OrderDecision,
@@ -189,15 +202,25 @@ def execute_order_with_retry(
     state: dict[str, Any],
     state_path: Path,
 ) -> dict[str, Any] | None:
-    """Place an order, isolating errors and retrying once at half size if refused."""
+    """Place an order, isolating errors.
+
+    - On a timeout (not an HTTP refusal), retry once with the SAME client_order_id
+      and same size (idempotent) so a late-accepted order is not duplicated and
+      the tag counter is not burned.
+    - On an HTTP refusal or rejected status, retry once at half size with a new counter.
+    """
+    scale = 1.0
+    need_new_counter = True
+    coid = ""
+
     for attempt in (1, 2):
-        scale = 1.0 if attempt == 1 else 0.5
         notional = round(decision.notional * scale, 2)
         qty = decision.qty * scale
 
-        state["order_counter"] = int(state.get("order_counter", 0)) + 1
-        save_state(state_path, state)
-        coid = format_client_order_id(commit8, state["order_counter"])
+        if need_new_counter:
+            state["order_counter"] = int(state.get("order_counter", 0)) + 1
+            save_state(state_path, state)
+            coid = format_client_order_id(commit8, state["order_counter"])
 
         try:
             resp = client.submit_order(
@@ -214,6 +237,8 @@ def execute_order_with_retry(
                     f"status={status} attempt={attempt}"
                 )
                 if attempt == 1:
+                    scale = 0.5
+                    need_new_counter = True
                     continue
                 return None
             log_info(
@@ -231,11 +256,22 @@ def execute_order_with_retry(
                 f"WARN HTTP {exc.code} on order {coid} ({decision.symbol} {decision.side} "
                 f"attempt={attempt}): {err_body}"
             )
+            scale = 0.5
+            need_new_counter = True
         except Exception as exc:
-            log_info(
-                f"WARN error on order {coid} ({decision.symbol} {decision.side} "
-                f"attempt={attempt}): {exc}"
-            )
+            if _is_timeout_error(exc):
+                log_info(
+                    f"WARN timeout on order {coid} ({decision.symbol} {decision.side} "
+                    f"attempt={attempt}): {exc}; retrying idempotently with same client_order_id"
+                )
+                need_new_counter = False
+            else:
+                log_info(
+                    f"WARN error on order {coid} ({decision.symbol} {decision.side} "
+                    f"attempt={attempt}): {exc}"
+                )
+                scale = 0.5
+                need_new_counter = True
     return None
 
 

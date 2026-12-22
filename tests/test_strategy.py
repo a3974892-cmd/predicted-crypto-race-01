@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import io
 from pathlib import Path
+import socket
 import tempfile
 import unittest
+import urllib.error
 
 import main as entrypoint
-from python.bot import format_client_order_id
+from python.bot import PredictedClient, execute_order_with_retry, format_client_order_id
 from python.strategy import (
     DRAWDOWN_BREAKER_PCT,
     FLATTEN_DEADLINE_UTC,
     FLOOR_WEIGHT,
     MAX_SLICE_WEIGHT,
     MIN_ORDER_NOTIONAL,
+    OrderDecision,
     PER_ASSET_CAP,
     SYMBOLS,
     TOTAL_EXPOSURE_CAP,
@@ -184,6 +188,84 @@ class TestStrategy(unittest.TestCase):
     def test_client_order_id_tag_format(self) -> None:
         tag = format_client_order_id("a1b2c3d4e5f6", 17)
         self.assertEqual(tag, "mf1.a1b2c3d4.17")
+
+    def test_client_default_timeout_and_retry_semantics(self) -> None:
+        client = PredictedClient("dummy-key")
+        self.assertEqual(client.timeout, 60.0)
+
+        dec = OrderDecision(
+            symbol="BTC-USD",
+            side="buy",
+            notional=500.0,
+            qty=0.01,
+            reason="slice_buy",
+        )
+
+        # 1. Timeout on attempt 1 -> retries with SAME client_order_id and full notional
+        calls_timeout: list[tuple[str, float | None]] = []
+
+        class TimeoutThenOkClient(PredictedClient):
+            def submit_order(
+                self,
+                client_order_id: str,
+                symbol: str,
+                side: str,
+                notional: float | None = None,
+                qty: float | None = None,
+            ) -> dict[str, str]:
+                calls_timeout.append((client_order_id, notional))
+                if len(calls_timeout) == 1:
+                    raise urllib.error.URLError(socket.timeout("read timed out"))
+                return {"status": "accepted", "client_order_id": client_order_id}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            state = {"order_counter": 5}
+            resp = execute_order_with_retry(
+                TimeoutThenOkClient("k"), dec, "deadbeef", state, state_path
+            )
+            self.assertIsNotNone(resp)
+            self.assertEqual(state["order_counter"], 6)
+            self.assertEqual(
+                calls_timeout,
+                [("mf1.deadbeef.6", 500.0), ("mf1.deadbeef.6", 500.0)],
+            )
+
+        # 2. HTTP refusal on attempt 1 -> retries at half size with a NEW counter
+        calls_refused: list[tuple[str, float | None]] = []
+
+        class RefusedThenOkClient(PredictedClient):
+            def submit_order(
+                self,
+                client_order_id: str,
+                symbol: str,
+                side: str,
+                notional: float | None = None,
+                qty: float | None = None,
+            ) -> dict[str, str]:
+                calls_refused.append((client_order_id, notional))
+                if len(calls_refused) == 1:
+                    raise urllib.error.HTTPError(
+                        url="https://api.predicted.gg/v1/orders",
+                        code=422,
+                        msg="Unprocessable Entity",
+                        hdrs=None,  # type: ignore[arg-type]
+                        fp=io.BytesIO(b'{"error":"volume_cap"}'),
+                    )
+                return {"status": "accepted", "client_order_id": client_order_id}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            state = {"order_counter": 10}
+            resp = execute_order_with_retry(
+                RefusedThenOkClient("k"), dec, "deadbeef", state, state_path
+            )
+            self.assertIsNotNone(resp)
+            self.assertEqual(state["order_counter"], 12)
+            self.assertEqual(
+                calls_refused,
+                [("mf1.deadbeef.11", 500.0), ("mf1.deadbeef.12", 250.0)],
+            )
 
     def test_main_copies_predicted_json_byte_identical(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent

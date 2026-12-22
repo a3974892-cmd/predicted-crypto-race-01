@@ -1,8 +1,8 @@
 # predicted-crypto-race-01
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Competition: make.fun](https://img.shields.io/badge/make.fun-predicted.gg-orange.svg)](https://make.fun/)
+![make.fun](https://make.fun/badge/predicted-crypto-race-01.svg)
+![rank](https://make.fun/badge/predicted-crypto-race-01/a3974892-cmd/predicted-crypto-race-01/rank.svg)
+![reward](https://make.fun/badge/predicted-crypto-race-01/a3974892-cmd/predicted-crypto-race-01/reward.svg)
 
 Low-variance, long-only crypto paper-trading bot for the **make.fun / predicted.gg** 24-hour race (`2026-12-22T12:00Z` to `2026-12-23T12:00Z`) trading `BTC-USD`, `ETH-USD`, and `SOL-USD`. Built with 100% Python standard library.
 

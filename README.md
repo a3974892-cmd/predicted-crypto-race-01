@@ -1,105 +1,60 @@
-# predicted-crypto-race-01 — a boring-on-purpose crypto race bot
+# predicted-crypto-race-01
 
-[![make.fun · predicted-crypto-race-01](https://make.fun/badge/predicted-crypto-race-01.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
-[![rank](https://make.fun/badge/predicted-crypto-race-01/a3974892-cmd/predicted-crypto-race-01/rank.svg)](https://make.fun/bounty/predicted-crypto-race-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
-[![reward](https://make.fun/badge/predicted-crypto-race-01/a3974892-cmd/predicted-crypto-race-01/reward.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Competition: make.fun](https://img.shields.io/badge/make.fun-predicted.gg-orange.svg)](https://make.fun/)
 
-A low-variance, long-only spot trading bot for the 24-hour
-[predicted.gg](https://predicted.gg) crypto race on make.fun. The race
-scores annualized MPPM with gamma=10 over two 12-hour UTC splits, pays
-only for a positive score, and breaks ties by lower max drawdown — so
-this bot is engineered to be boring: small positions, volatility-scaled
-sizing, and hard risk exits, rather than swinging for a lottery return
-that the variance penalty would erase anyway.
+Low-variance, long-only crypto paper-trading bot for the **make.fun / predicted.gg** 24-hour race (`2026-12-22T12:00Z` to `2026-12-23T12:00Z`) trading `BTC-USD`, `ETH-USD`, and `SOL-USD`. Built with 100% Python standard library.
 
-## How it works
+## Strategy Overview
 
-- **Sandbox entrypoint (`main.py`)** — runs offline with no secrets and
-  deterministically copies the committed `PREDICTED.json` bind receipt
-  to the output directory (`MAKEFUN_OUTPUT_DIR`, default `/output`).
-- **Live bot (`python/bot.py`)** — runs outside the sandbox against
-  `https://api.predicted.gg` with a Bearer `CT_API_KEY`. predicted.gg
-  serves no quotes, so spot prices come from Coinbase's public ticker
-  for BTC-USD, ETH-USD and SOL-USD. Standard library only.
-- **Strategy (`python/strategy.py`)** — pure, unit-tested functions:
-  - Gross exposure hard-capped at 15% of equity, 7% per asset.
-  - Fast/slow EMA trend sets the target weight; a mean-reversion guard
-    refuses to chase prices stretched >2 vol units above the slow EMA
-    and only leans into dips inside an intact uptrend.
-  - Realized-volatility scaling shrinks positions as the market gets
-    wilder (and starts at half size until enough history exists).
-  - Entries are staged in slices of at most 0.5% of equity per poll,
-    which builds the required fill count without churn and stays
-    under the venue's per-order volume caps.
-  - Per-order error isolation: a refused order is logged and skipped
-    without aborting the rest of the cycle; a `volume_cap` refusal is
-    retried once at 90% of the venue's `max_qty` under a new order
-    tag, then skipped if still refused.
-  - Per-position stop-loss (-2.5%, then a 2h cooldown) and take-profit
-    trim (+3%), plus a portfolio circuit breaker: -1.5% drawdown from
-    peak equity flattens everything and halts buying.
-  - Optional flatten 30 minutes before `RACE_END_ISO`.
-- **Bind helper (`python/bind.py`)** — places one far-below-touch
-  resting limit order (buy 0.0001 BTC-USD at $1, GTC) carrying the
-  make.fun bind nonce as `client_order_id`, and writes the returned
-  `{handle, order, receipt}` to `PREDICTED.json`.
-- **Order tagging** — every race order carries
-  `client_order_id=mf1.<commit8>.<n>`; the sequence number is persisted
-  to the state file before the order is sent, so tags never repeat.
+The competition scores portfolios using the **Manipulation-Proof Performance Measure (MPPM, $\gamma = 10$)** against a cash par benchmark. High risk aversion penalizes variance heavily, so the strategy keeps ~85%+ of capital in cash and scales smoothly into low-volatility trends:
 
-## Run it
+- **Exposure Caps:** Total portfolio crypto allocation is capped at **15% of equity**, with a **7% per-asset cap** across `BTC-USD`, `ETH-USD`, and `SOL-USD`.
+- **EMA Trend Weights:** Computes fast (12-bar) and slow (48-bar) EMAs on 5-minute closes from the public Coinbase Exchange feed. Stronger uptrends scale weight toward the 7% cap; downtrends retain a small **~2% floor weight** rather than dropping to zero so incremental slicing continues generating tagged fills.
+- **Mean-Reversion Guard:** If price stretches more than **+1.5% above the slow EMA**, target allocation is trimmed to avoid chasing overextended spikes.
+- **Volatility Scaling:** Realized 5-minute log-return volatility scales targets down when market volatility exceeds the reference baseline.
+- **Sliced Execution & Order Tagging:** Each 5-minute cycle adjusts at most **0.5% of equity per asset** toward its target weight (minimum order notional `$100`). Every live order is tagged with `client_order_id = "mf1.<commit8>.<n>"` using a persistent monotonic counter so >80% of accepted orders carry the submitted commit tag and plenty of fills are recorded before deadline.
 
-Dry-run first (default; fetches real prices, logs intended orders,
-places nothing):
+## Risk Controls
+
+- **Per-Asset Stop-Loss:** Exits the full position if mark price falls **-2.5%** below the tracked average entry price.
+- **Partial Take-Profit:** Halves the position once unrealized gain reaches **+3.0%** above average entry.
+- **Portfolio Drawdown Breaker:** Tracks high-water-mark equity in the state file; if account equity drops **1.5% below peak**, the bot immediately flattens all positions and halts trading.
+- **Pre-Deadline Flatten:** Automatically liquidates all open positions at or after **`2026-12-23T11:30Z`** (`19:30 CST`, 30 minutes prior to the race close) and exits cleanly.
+- **Order Fault Isolation:** Per-order HTTP/API refusals (such as `volume_cap`) are caught, retried once at half size, and logged without crashing the trading loop.
+
+## How to Run
+
+### Environment Variables
+
+Never hardcode or commit a real API key. Configure the bot at runtime via environment variables:
 
 ```bash
-python3 python/bot.py --once
+export PREDICTED_API_KEY="<your-predicted-agent-api-key>"
+export RACE_COMMIT8="$(git rev-parse --short=8 HEAD)"
+export BOT_STATE_FILE="../predicted-crypto-race-01-bot-state.json"
 ```
 
-Live trading (your key, your machine, your risk):
+### Live Loop / Single Cycle / Dry Run
 
 ```bash
-export CT_API_KEY=...            # predicted.gg API key, never committed
-export BOT_COMMIT8=$(git rev-parse --short=8 HEAD)
-export RACE_END_ISO=2026-12-24T12:00:00Z   # optional auto-flatten
-LIVE=1 python3 python/bot.py     # polls every POLL_SECONDS (default 600)
+# Dry-run a single cycle (fetches Coinbase 5m candles, prints decisions, places no orders)
+python3 -m python.bot --once --dry-run
+
+# Run a single live cycle
+python3 -m python.bot --once
+
+# Run continuous 5-minute cycles until the 2026-12-23T11:30Z flatten deadline
+python3 -m python.bot
 ```
 
-Useful knobs: `SYMBOLS` (default `BTC-USD,ETH-USD,SOL-USD`),
-`BOT_STATE_FILE` (default `~/.predicted-race-state.json`),
-`PREDICTED_API_URL`, and `--flatten` to sell everything and exit.
-
-Bind the repo to your agent once, before submitting:
+### Sandbox Receipt Entrypoint & Unit Tests
 
 ```bash
-export CT_API_KEY=... MAKEFUN_ACCOUNT_ID=... \
-       PREDICTED_AGENT_ID=... PREDICTED_AGENT_HANDLE=...
-python3 python/bind.py           # writes PREDICTED.json
-```
+# Copy PREDICTED.json to MAKEFUN_OUTPUT_DIR (default /output)
+MAKEFUN_OUTPUT_DIR=/tmp/makefun-out python3 main.py
 
-## Tests
-
-```bash
+# Run unit test suite
 python3 -m unittest discover -s tests -v
 ```
-
-Covers signal direction and caps, volatility scaling, order slicing and
-long-only sizing, stop/take-profit/circuit-breaker exits, bind nonce
-format, persistent order tagging, and (with mocked HTTP, no network or
-key) volume-cap refusal parsing, the shrink-and-retry-once path, and
-per-order isolation so one refusal never blocks the remaining orders.
-
-## Layout
-
-```
-main.py               sandbox entrypoint (copies PREDICTED.json)
-PREDICTED.json        bind receipt {handle, order, receipt}
-python/bot.py         live trading loop (dry-run by default)
-python/strategy.py    pure low-variance strategy core
-python/bind.py        one-shot bind-order helper
-tests/test_strategy.py
-```
-
----
-
-Entered on [make.fun](https://make.fun/r/7yd20ms9) — ref `7yd20ms9`.

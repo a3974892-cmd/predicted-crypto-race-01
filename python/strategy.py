@@ -1,209 +1,360 @@
-"""Low-variance strategy core for the 24h predicted.gg crypto race.
+"""Pure strategy functions for the low-variance crypto paper-trading bot.
 
-Scoring is annualized MPPM with gamma=10 over two 12h UTC splits, paid
-only when positive, ties broken by lower max drawdown. Gamma=10 makes
-the variance penalty (gamma/2)*sigma^2 brutal, so this strategy is
-built to be boring on purpose:
-
-* Long-only spot, tiny gross exposure (hard cap, default 15% of equity).
-* Per-asset target weights scaled down as realized volatility rises.
-* Trend following (fast/slow EMA) decides direction; a mean-reversion
-  guard refuses to chase prices stretched far above the slow EMA and
-  only leans in on dips inside an intact uptrend.
-* Hard per-position stop-loss / take-profit trims, and a portfolio
-  drawdown circuit breaker that flattens everything and halts buying.
-
-Everything here is pure functions over plain numbers so it can be unit
-tested without any network or account access. Standard library only.
+All functions in this module are pure and free of I/O so they can be
+deterministically unit-tested.
 """
 
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import math
-from dataclasses import dataclass, field
+from typing import Mapping, Sequence
 
-# --- Tunables (conservative defaults; bot.py may override via env) ---
-MAX_GROSS_FRACTION = 0.15       # never more than 15% of equity exposed
-MAX_PER_ASSET_FRACTION = 0.07   # single-asset cap
-BASE_PER_ASSET_FRACTION = 0.045  # neutral-trend starting weight
-TARGET_BAR_VOL = 0.004          # desired per-bar (poll interval) vol
-STOP_LOSS_FRACTION = 0.025      # flatten a position down 2.5% from entry
-TAKE_PROFIT_FRACTION = 0.03     # trim half a position up 3% from entry
-MAX_DRAWDOWN_FRACTION = 0.015   # portfolio circuit breaker at -1.5%
-MIN_TRADE_FRACTION = 0.002      # ignore rebalances below 0.2% of equity
-MAX_SLICE_FRACTION = 0.005      # stage entries: <=0.5% of equity/order
-                                # (halved after live volume_cap refusals
-                                # at 1% slices; smaller slices stay
-                                # under typical venue volume caps and
-                                # stage more fills per target)
+SYMBOLS: tuple[str, ...] = ("BTC-USD", "ETH-USD", "SOL-USD")
 
+TOTAL_EXPOSURE_CAP: float = 0.15
+PER_ASSET_CAP: float = 0.07
+FLOOR_WEIGHT: float = 0.02
+MAX_SLICE_WEIGHT: float = 0.005
+MIN_ORDER_NOTIONAL: float = 100.0
 
-def clamp(value, low, high):
-    return max(low, min(high, value))
+FAST_EMA_SPAN: int = 12
+SLOW_EMA_SPAN: int = 48
+STRETCH_THRESHOLD: float = 0.015
+STRETCH_TRIM_FACTOR: float = 0.50
+REF_VOL_5M: float = 0.0035
 
+STOP_LOSS_PCT: float = -0.025
+TAKE_PROFIT_PCT: float = 0.030
+DRAWDOWN_BREAKER_PCT: float = 0.015
 
-def ema(values, period):
-    """Exponential moving average of the last value; None if empty."""
-    if not values:
-        return None
-    alpha = 2.0 / (period + 1.0)
-    result = float(values[0])
-    for value in values[1:]:
-        result = alpha * float(value) + (1.0 - alpha) * result
-    return result
+FLATTEN_DEADLINE_UTC: datetime = datetime(2026, 12, 23, 11, 30, 0, tzinfo=timezone.utc)
 
 
-def realized_vol(prices):
-    """Stdev of per-bar log returns; None until enough samples."""
-    if len(prices) < 6:
-        return None
-    returns = []
-    for prev, cur in zip(prices, prices[1:]):
-        if prev > 0 and cur > 0:
-            returns.append(math.log(cur / prev))
-    if len(returns) < 5:
-        return None
-    mean = sum(returns) / len(returns)
-    variance = sum((r - mean) ** 2 for r in returns) / (len(returns) - 1)
-    return math.sqrt(variance)
-
-
-def vol_scale(prices):
-    """Position multiplier in [0.2, 1.0]: calmer market, fuller size.
-
-    With too little history we assume elevated vol and start at half
-    size rather than guessing the market is calm.
-    """
-    vol = realized_vol(prices)
-    if vol is None:
-        return 0.5
-    if vol <= 0:
-        return 1.0
-    return clamp(TARGET_BAR_VOL / vol, 0.2, 1.0)
-
-
-@dataclass
-class Signal:
+@dataclass(frozen=True)
+class OrderDecision:
     symbol: str
-    price: float
-    trend: float          # (ema_fast - ema_slow) / ema_slow
-    stretch: float        # (price - ema_slow) in per-bar vol units
-    vol_multiplier: float
-    target_fraction: float  # desired weight of equity, long-only >= 0
-    reason: str = ""
+    side: str  # "buy" or "sell"
+    notional: float
+    qty: float
+    reason: str
+    new_tp_taken: bool = False
 
 
-def signal_for(symbol, prices):
-    """Compute the target weight for one symbol from its price history.
+def compute_ema(closes: Sequence[float], span: int) -> float:
+    """Compute Exponential Moving Average over chronological closes (oldest first)."""
+    if not closes:
+        raise ValueError("closes must not be empty")
+    if span <= 1:
+        return float(closes[-1])
+    alpha = 2.0 / (span + 1.0)
+    ema_val = float(closes[0])
+    for price in closes[1:]:
+        ema_val = alpha * float(price) + (1.0 - alpha) * ema_val
+    return ema_val
 
-    `prices` is oldest-first and includes the latest price last. With
-    very little history the bot still takes a small starter position
-    (the race needs fills and only pays for a positive score), but at
-    half size until the EMAs have something to chew on.
+
+def compute_realized_vol(closes: Sequence[float], window: int = 24) -> float:
+    """Compute sample standard deviation of 5-minute log returns over recent closes."""
+    if len(closes) < 2:
+        return 0.0
+    tail = closes[-(window + 1) :] if len(closes) > window + 1 else closes
+    returns: list[float] = []
+    for prev_p, cur_p in zip(tail[:-1], tail[1:]):
+        if prev_p > 0.0 and cur_p > 0.0:
+            returns.append(math.log(cur_p / prev_p))
+    if not returns:
+        return 0.0
+    if len(returns) == 1:
+        return abs(returns[0])
+    mean_ret = sum(returns) / len(returns)
+    var = sum((r - mean_ret) ** 2 for r in returns) / (len(returns) - 1)
+    return math.sqrt(max(0.0, var))
+
+
+def compute_asset_raw_weight(
+    closes: Sequence[float],
+    fast_span: int = FAST_EMA_SPAN,
+    slow_span: int = SLOW_EMA_SPAN,
+    floor_weight: float = FLOOR_WEIGHT,
+    per_asset_cap: float = PER_ASSET_CAP,
+    stretch_threshold: float = STRETCH_THRESHOLD,
+    stretch_trim_factor: float = STRETCH_TRIM_FACTOR,
+    ref_vol: float = REF_VOL_5M,
+) -> float:
+    """Compute single-asset target weight before portfolio-wide cap normalization.
+
+    - Uptrend (fast EMA > slow EMA) scales weight from floor_weight up toward per_asset_cap.
+    - Downtrend keeps a small non-zero floor_weight (~2%) so sliced adjustments continue.
+    - Mean-reversion guard trims weight when price is stretched far above slow EMA.
+    - Volatility scaling shrinks weight when recent realized vol exceeds reference vol.
     """
-    price = float(prices[-1])
-    fast = ema(prices, 6)
-    slow = ema(prices, 24)
-    trend = (fast - slow) / slow if slow else 0.0
-    vol = realized_vol(prices)
-    bar_vol = vol if vol else TARGET_BAR_VOL * 2
-    stretch = ((price - slow) / slow) / bar_vol if slow else 0.0
-    multiplier = vol_scale(prices)
+    if not closes or closes[-1] <= 0.0:
+        return 0.0
 
-    # Trend score in (-1, 1): how strong the drift is vs normal noise.
-    score = math.tanh(trend / (2.0 * bar_vol)) if bar_vol > 0 else 0.0
-    # Long-only: neutral trend -> base weight, strong uptrend -> cap,
-    # downtrend -> shrink toward zero (cash beats catching knives when
-    # variance is penalized this heavily).
-    if score >= 0:
-        weight = BASE_PER_ASSET_FRACTION + score * (
-            MAX_PER_ASSET_FRACTION - BASE_PER_ASSET_FRACTION)
-        reason = "uptrend"
+    fast_ema = compute_ema(closes, fast_span)
+    slow_ema = compute_ema(closes, slow_span)
+    if slow_ema <= 0.0:
+        return 0.0
+
+    trend_diff = (fast_ema - slow_ema) / slow_ema
+    if trend_diff <= 0.0:
+        base_weight = floor_weight
     else:
-        weight = BASE_PER_ASSET_FRACTION * (1.0 + score)
-        reason = "downtrend, de-risking"
+        # Full trend boost reached at +0.6% EMA spread on 5m bars
+        strength = min(1.0, trend_diff / 0.006)
+        base_weight = floor_weight + strength * (per_asset_cap - floor_weight)
 
-    # Mean-reversion guard: never chase a vertical move; a dip inside
-    # a non-negative trend is the only place we lean in a little.
-    if stretch > 2.0:
-        weight *= 0.4
-        reason += "; stretched above mean, not chasing"
-    elif stretch < -2.0 and score >= 0:
-        weight = min(MAX_PER_ASSET_FRACTION, weight * 1.25)
-        reason += "; dip in uptrend, leaning in"
-    elif stretch < -3.0:
-        weight *= 0.5
-        reason += "; falling fast, standing back"
+    # Volatility scaling: higher realized vol -> smaller target weight
+    vol = compute_realized_vol(closes)
+    if vol > ref_vol and vol > 0.0:
+        vol_scale = max(0.35, min(1.0, ref_vol / vol))
+    elif vol > 0.0:
+        # Mild boost in very calm regimes, still bounded by per_asset_cap later
+        vol_scale = min(1.15, max(1.0, ref_vol / max(vol, ref_vol * 0.5)))
+    else:
+        vol_scale = 1.0
 
-    weight *= multiplier
-    weight = clamp(weight, 0.0, MAX_PER_ASSET_FRACTION)
-    return Signal(symbol, price, trend, stretch, multiplier, weight, reason)
+    weight = base_weight * vol_scale
+    if trend_diff <= 0.0:
+        # Ensure downtrend floor remains positive but scaled if vol is extreme
+        weight = max(floor_weight * 0.5, min(per_asset_cap, weight))
 
+    # Mean-reversion guard: if current close is stretched well above slow EMA, trim target
+    last_close = float(closes[-1])
+    stretch = (last_close - slow_ema) / slow_ema
+    if stretch > stretch_threshold:
+        excess = stretch - stretch_threshold
+        trim = max(0.25, stretch_trim_factor * (1.0 - min(0.8, excess / stretch_threshold)))
+        weight *= trim
 
-def cap_gross(signals):
-    """Scale all target weights down proportionally to the gross cap."""
-    total = sum(s.target_fraction for s in signals)
-    if total <= MAX_GROSS_FRACTION or total <= 0:
-        return signals
-    factor = MAX_GROSS_FRACTION / total
-    for s in signals:
-        s.target_fraction *= factor
-    return signals
-
-
-@dataclass
-class PlannedOrder:
-    symbol: str
-    side: str             # "buy" or "sell"
-    notional: float       # USD value of the order
-    reason: str = ""
+    return max(0.0, min(per_asset_cap, weight))
 
 
-def plan_orders(signals, equity, current_values, min_trade_usd=5.0):
-    """Turn target weights into staged rebalance orders.
+def compute_target_weights(
+    closes_by_symbol: Mapping[str, Sequence[float]],
+    total_cap: float = TOTAL_EXPOSURE_CAP,
+    per_asset_cap: float = PER_ASSET_CAP,
+    floor_weight: float = FLOOR_WEIGHT,
+    stretch_threshold: float = STRETCH_THRESHOLD,
+    ref_vol: float = REF_VOL_5M,
+) -> dict[str, float]:
+    """Compute portfolio target weights across symbols respecting per-asset and total caps."""
+    raw: dict[str, float] = {}
+    for sym, closes in closes_by_symbol.items():
+        w = compute_asset_raw_weight(
+            closes,
+            floor_weight=floor_weight,
+            per_asset_cap=per_asset_cap,
+            stretch_threshold=stretch_threshold,
+            ref_vol=ref_vol,
+        )
+        raw[sym] = min(per_asset_cap, max(0.0, w))
 
-    current_values maps symbol -> current USD value held. Orders are
-    sliced to MAX_SLICE_FRACTION of equity so entries stage in over
-    several polls (which also builds the required fill count without
-    churn), and dust rebalances below the minimum are skipped.
+    total_raw = sum(raw.values())
+    if total_raw > total_cap and total_raw > 0.0:
+        scale = total_cap / total_raw
+        return {sym: w * scale for sym, w in raw.items()}
+    return raw
+
+
+def check_drawdown_breaker(
+    equity: float,
+    peak_equity: float,
+    max_drawdown_pct: float = DRAWDOWN_BREAKER_PCT,
+) -> tuple[bool, float]:
+    """Return (breaker_triggered, updated_peak_equity).
+
+    Triggers when equity falls >= max_drawdown_pct (1.5%) below peak_equity.
     """
-    if equity <= 0:
-        return []
-    min_trade = max(min_trade_usd, MIN_TRADE_FRACTION * equity)
-    max_slice = MAX_SLICE_FRACTION * equity
-    orders = []
-    for s in signals:
-        target_value = s.target_fraction * equity
-        held = current_values.get(s.symbol, 0.0)
-        delta = target_value - held
-        if abs(delta) < min_trade:
-            continue
-        notional = min(abs(delta), max_slice)
-        if delta < 0:
-            notional = min(notional, held)  # long-only: never oversell
-            if notional < min_trade and held >= min_trade:
-                notional = held  # closing a small remainder fully
-            elif notional < min_trade:
-                continue
-        orders.append(PlannedOrder(
-            s.symbol, "buy" if delta > 0 else "sell", notional,
-            "{}: target {:.1%} of equity".format(s.symbol,
-                                                 s.target_fraction)))
-    return orders
+    updated_peak = max(float(peak_equity), float(equity))
+    if updated_peak <= 0.0:
+        return False, updated_peak
+    drawdown = (updated_peak - float(equity)) / updated_peak
+    return drawdown >= max_drawdown_pct - 1e-12, updated_peak
 
 
-def position_exit(entry_price, mark_price):
-    """Return 'stop', 'take_profit', or None for one held position."""
-    if not entry_price or entry_price <= 0 or not mark_price:
+def is_past_flatten_deadline(
+    now_utc: datetime,
+    deadline_utc: datetime = FLATTEN_DEADLINE_UTC,
+) -> bool:
+    """Return True if now_utc is at or after the flatten deadline (2026-12-23T11:30Z)."""
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = now_utc.astimezone(timezone.utc)
+    return now_utc >= deadline_utc
+
+
+def evaluate_stop_or_tp(
+    qty: float,
+    mark_price: float,
+    avg_entry_price: float,
+    tp_taken: bool = False,
+    stop_loss_pct: float = STOP_LOSS_PCT,
+    take_profit_pct: float = TAKE_PROFIT_PCT,
+    min_notional: float = MIN_ORDER_NOTIONAL,
+) -> tuple[str | None, float, bool]:
+    """Check per-asset stop-loss (-2.5%) and take-profit (+3% halve position).
+
+    Returns (action, sell_qty, new_tp_taken) where action is "stop_loss", "take_profit", or None.
+    """
+    if qty <= 0.0 or mark_price <= 0.0 or avg_entry_price <= 0.0:
+        return None, 0.0, tp_taken
+
+    pnl_pct = (mark_price - avg_entry_price) / avg_entry_price
+    pos_notional = qty * mark_price
+
+    if pnl_pct <= stop_loss_pct:
+        if pos_notional < min_notional:
+            return None, 0.0, tp_taken
+        return "stop_loss", qty, False
+
+    if pnl_pct >= take_profit_pct and not tp_taken:
+        half_qty = qty * 0.5
+        if half_qty * mark_price >= min_notional:
+            return "take_profit", half_qty, True
+        elif pos_notional >= min_notional:
+            return "take_profit", qty, True
+
+    return None, 0.0, tp_taken
+
+
+def compute_slice_order(
+    symbol: str,
+    equity: float,
+    current_qty: float,
+    mark_price: float,
+    target_weight: float,
+    max_slice_weight: float = MAX_SLICE_WEIGHT,
+    min_notional: float = MIN_ORDER_NOTIONAL,
+) -> OrderDecision | None:
+    """Compute a single sliced order moving at most max_slice_weight (0.5%) of equity toward target."""
+    if equity <= 0.0 or mark_price <= 0.0:
         return None
-    change = (mark_price - entry_price) / entry_price
-    if change <= -STOP_LOSS_FRACTION:
-        return "stop"
-    if change >= TAKE_PROFIT_FRACTION:
-        return "take_profit"
-    return None
+
+    current_notional = max(0.0, current_qty) * mark_price
+    target_notional = max(0.0, target_weight) * equity
+    delta_notional = target_notional - current_notional
+    max_slice_notional = max_slice_weight * equity
+
+    if abs(delta_notional) < min_notional:
+        return None
+
+    slice_notional = min(abs(delta_notional), max_slice_notional)
+    if slice_notional < min_notional:
+        return None
+
+    if delta_notional > 0.0:
+        buy_qty = slice_notional / mark_price
+        return OrderDecision(
+            symbol=symbol,
+            side="buy",
+            notional=round(slice_notional, 2),
+            qty=buy_qty,
+            reason="slice_buy",
+        )
+
+    sell_notional = min(slice_notional, current_notional)
+    if sell_notional < min_notional:
+        return None
+    sell_qty = min(current_qty, sell_notional / mark_price)
+    if sell_qty <= 0.0:
+        return None
+    return OrderDecision(
+        symbol=symbol,
+        side="sell",
+        notional=round(sell_qty * mark_price, 2),
+        qty=sell_qty,
+        reason="slice_sell",
+    )
 
 
-def circuit_breaker(equity, peak_equity):
-    """True when drawdown from peak equity trips the breaker."""
-    if not peak_equity or peak_equity <= 0:
-        return False
-    return (peak_equity - equity) / peak_equity >= MAX_DRAWDOWN_FRACTION
+def plan_cycle_orders(
+    now_utc: datetime,
+    equity: float,
+    peak_equity: float,
+    positions: Mapping[str, tuple[float, float]],  # symbol -> (qty, mark_price)
+    closes_by_symbol: Mapping[str, Sequence[float]],
+    entry_prices: Mapping[str, float],
+    tp_taken_by_symbol: Mapping[str, bool] | None = None,
+    breaker_latched: bool = False,
+    min_notional: float = MIN_ORDER_NOTIONAL,
+) -> tuple[list[OrderDecision], bool, float]:
+    """Plan all orders for one 5-minute cycle.
+
+    Returns (decisions, breaker_active, updated_peak_equity).
+    """
+    tp_flags = dict(tp_taken_by_symbol or {})
+    triggered, updated_peak = check_drawdown_breaker(equity, peak_equity)
+    breaker_active = bool(breaker_latched or triggered)
+    past_deadline = is_past_flatten_deadline(now_utc)
+
+    decisions: list[OrderDecision] = []
+
+    if past_deadline or breaker_active:
+        reason = "flatten_deadline" if past_deadline else "drawdown_breaker"
+        for sym in SYMBOLS:
+            qty, mark_price = positions.get(sym, (0.0, 0.0))
+            if mark_price <= 0.0 and sym in closes_by_symbol and closes_by_symbol[sym]:
+                mark_price = float(closes_by_symbol[sym][-1])
+            notional = qty * mark_price
+            if qty > 0.0 and notional >= min_notional:
+                decisions.append(
+                    OrderDecision(
+                        symbol=sym,
+                        side="sell",
+                        notional=round(notional, 2),
+                        qty=qty,
+                        reason=reason,
+                        new_tp_taken=False,
+                    )
+                )
+        return decisions, breaker_active, updated_peak
+
+    target_weights = compute_target_weights(closes_by_symbol)
+
+    for sym in SYMBOLS:
+        qty, mark_price = positions.get(sym, (0.0, 0.0))
+        if mark_price <= 0.0 and sym in closes_by_symbol and closes_by_symbol[sym]:
+            mark_price = float(closes_by_symbol[sym][-1])
+        if mark_price <= 0.0:
+            continue
+
+        avg_entry = float(entry_prices.get(sym, 0.0))
+        tp_done = bool(tp_flags.get(sym, False))
+
+        action, sell_qty, new_tp = evaluate_stop_or_tp(
+            qty=qty,
+            mark_price=mark_price,
+            avg_entry_price=avg_entry,
+            tp_taken=tp_done,
+            min_notional=min_notional,
+        )
+        if action is not None and sell_qty > 0.0:
+            decisions.append(
+                OrderDecision(
+                    symbol=sym,
+                    side="sell",
+                    notional=round(sell_qty * mark_price, 2),
+                    qty=sell_qty,
+                    reason=action,
+                    new_tp_taken=new_tp,
+                )
+            )
+            continue
+
+        target_w = target_weights.get(sym, 0.0)
+        slice_order = compute_slice_order(
+            symbol=sym,
+            equity=equity,
+            current_qty=qty,
+            mark_price=mark_price,
+            target_weight=target_w,
+            min_notional=min_notional,
+        )
+        if slice_order is not None:
+            decisions.append(slice_order)
+
+    return decisions, breaker_active, updated_peak
